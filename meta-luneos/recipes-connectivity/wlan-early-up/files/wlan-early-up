@@ -1,0 +1,41 @@
+#!/bin/sh
+# wlan-early-up - open wlan0 before ConnMan looks at it, so ConnMan sees the real MAC.
+#
+# A Broadcom DHD driver registers wlan0 at module load with a RANDOM placeholder
+# MAC (00:90:4c:xx:xx:xx, different on every boot) and only programs the real one
+# when the interface is first opened (dhd_open downloads the firmware and reads
+# the address back, ~1.6 s later). ConnMan creates its device the moment it sees
+# wlan0 and builds every Wi-Fi service ID from that MAC:
+#     wifi_<mac>_<hex ssid>_<security>
+# so with the placeholder the saved network from the last boot never matches and
+# the phone forgets its Wi-Fi password at every reboot.
+#
+# Open the interface first and wait for the real MAC to appear. Ordered Before=
+# wpa-supplicant.service and connman.service by the unit.
+#
+# Only acts when wlan0 carries the Broadcom placeholder prefix, so any other
+# driver (which already registers its real MAC) is left alone and this exits at once.
+IFACE=wlan0
+ADDR=/sys/class/net/$IFACE/address
+PLACEHOLDER_PREFIX="00:90:4c"
+
+[ -r "$ADDR" ] || exit 0
+case "$(cat "$ADDR")" in
+    "$PLACEHOLDER_PREFIX":*) ;;
+    *) exit 0 ;;
+esac
+
+echo "wlan-early-up: $IFACE has placeholder MAC $(cat "$ADDR"), opening it first"
+ip link set "$IFACE" up 2>/dev/null
+
+# Bounded by wall-clock time so a stuck driver can never hold ConnMan back for long.
+start=$(date +%s)
+while [ $(( $(date +%s) - start )) -lt 10 ]; do
+    case "$(cat "$ADDR")" in
+        "$PLACEHOLDER_PREFIX":*) ;;
+        *) echo "wlan-early-up: $IFACE now has MAC $(cat "$ADDR")"; exit 0 ;;
+    esac
+    sleep 0.2 2>/dev/null || sleep 1
+done
+echo "wlan-early-up: $IFACE still has the placeholder MAC after waiting; carrying on" >&2
+exit 0

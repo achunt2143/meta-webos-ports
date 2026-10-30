@@ -1,0 +1,16 @@
+[Unit]
+Description=Open wlan0 before ConnMan so it sees the real MAC
+# wlan0 is registered by the Android container's module loading, so wait for the
+# container to be up. Not Requires=: if wlan0 is not there yet (or never is) this
+# is skipped and boot continues exactly as before.
+After=android-system.service
+Before=wpa-supplicant.service connman.service
+ConditionPathExists=/sys/class/net/wlan0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/wlan-early-up
+
+[Install]
+WantedBy=multi-user.target

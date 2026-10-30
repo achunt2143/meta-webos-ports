@@ -182,6 +182,7 @@ LIBHYBRIS_RDEPENDS = " \
     ofono-binder-plugin \
     wlan-suspend-mode \
     wlan-dynamic-start \
+    wlan-early-up \
     \
     droidcam2v4l2 \
 "
