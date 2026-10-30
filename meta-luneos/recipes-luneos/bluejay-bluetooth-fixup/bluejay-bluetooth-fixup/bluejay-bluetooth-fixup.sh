@@ -20,6 +20,19 @@
 #    (GBINDER_STATUS_DEAD_OBJECT) and the HAL dies in close() with
 #    "bad_function_call". Enabling the technology stops that fight.
 #
+# 3. The adapter bluebinder creates must not be born soft-blocked. The kernel
+#    creates hci0 unblocked, but systemd-rfkill (socket-activated on rfkill
+#    events) restores its saved state onto every newly appearing device, and
+#    the saved state for the type is /var/lib/systemd/rfkill/bluetooth. If that
+#    ever holds 1 (blocked) - it is rewritten from whatever the last device
+#    looked like at shutdown - hci0 is blocked within ~5 ms of being created:
+#    bluetoothd reports PowerState "off-blocked" and the webOS Bluetooth toggle
+#    fails with "Failed to change bluetooth power status". It is self-
+#    perpetuating, since a blocked adapter at shutdown saves 1 again. A fresh
+#    /var has no saved state, which is why the first boot after a flash works
+#    and later ones may not. Reset it to unblocked and unblock before bluebinder
+#    creates the adapter.
+#
 # Idempotent, safe every boot.
 
 # This ships in the generic halium-arm64 rootfs, so identify the device from the
@@ -43,6 +56,11 @@ if [ ! -d /sys/module/hci_vhci ]; then
         echo "bluejay-bluetooth-fixup: bluetooth.ko never appeared, not loading hci_vhci"
     fi
 fi
+
+# Make sure the adapter bluebinder is about to create is not born blocked.
+mkdir -p /var/lib/systemd/rfkill
+echo 0 > /var/lib/systemd/rfkill/bluetooth
+rfkill unblock bluetooth 2>/dev/null
 
 # connman may still be coming up; enabling an already enabled technology is a no-op.
 i=0
