@@ -26,7 +26,14 @@ VENDOR=/android/vendor
 command -v binder-ping >/dev/null 2>&1 || exit 0
 
 # No fingerprint HAL shipped at all: nothing to wait for.
-if ! ls $VENDOR/etc/init/*fingerprint*.rc $VENDOR/etc/init/*biometrics*.rc >/dev/null 2>&1; then
+#
+# ls exits non-zero if ANY of its arguments is missing, so with two patterns it
+# only succeeds when both globs match. A vendor with just one of them - the
+# Pixel 6a has fingerprint-goodix.rc and nothing named *biometrics*.rc - was
+# therefore treated as having no HAL, biomd started at once, looked the HAL up
+# once before it had registered, and the settings app reported no sensor.
+# Test whether anything was listed instead.
+if ! ls $VENDOR/etc/init/*fingerprint*.rc $VENDOR/etc/init/*biometrics*.rc 2>/dev/null | grep -q .; then
     echo "biomd-hal-wait: the vendor ships no fingerprint HAL, not waiting"
     exit 0
 fi
