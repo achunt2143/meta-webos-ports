@@ -1,0 +1,15 @@
+[Unit]
+Description=meta-webos - "%n" - hci_vhci module and connman Bluetooth for bluebinder
+After=android-system.service connman.service
+Wants=connman.service
+Before=bluebinder.service
+
+[Service]
+Type=oneshot
+ExecStart=/lib/systemd/system/scripts/bluejay-bluetooth-fixup.sh
+RemainAfterExit=yes
+# Waits for bluetooth.ko to be loaded by the container, up to a minute.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -415,6 +415,10 @@ RDEPENDS:${PN}:remove:tenderloin-halium = "bluebinder"
 # the script checks /proc/device-tree/compatible and does nothing elsewhere.
 RDEPENDS:${PN}:append:halium-arm64 = " bluejay-trusty-storage-fixup"
 
+# Loads hci_vhci and enables Bluetooth in connman so bluebinder has something to
+# proxy into; gated on the device tree at runtime like the one above.
+RDEPENDS:${PN}:append:halium-arm64 = " bluejay-bluetooth-fixup"
+
 RDEPENDS:${PN}:append:hammerhead = " alsa-utils-systemd mesa-megadriver rmtfs qrtr rpmsgexport"
 RDEPENDS:${PN}:append:tenderloin = " alsa-utils-systemd rmtfs qrtr rpmsgexport"
 RDEPENDS:${PN}:append:tenderloin71 = " alsa-utils-systemd rmtfs qrtr rpmsgexport"
