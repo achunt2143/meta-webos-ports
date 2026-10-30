@@ -1,0 +1,128 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] fingerprint: AIDL nested parcelables carry a non-null marker
+
+Every non-null parcelable on the AIDL wire is an int32 1, then its own size
+header, then its fields. That holds for method arguments, return values,
+parcelable fields and vector elements alike (the NDK writes it with
+AParcel_writeParcelable). The AIDL backend treated the size header as the
+first word, so everything after the first parcelable was read four bytes out.
+
+Seen on a Pixel 6a (Android 16, Goodix IFingerprint v3), from hex dumps of the
+real replies:
+
+ * getSensorProps reply: 00000000 | 01000000 count | 01000000 present |
+   c0010000 size | 01000000 present | 78010000 size | 00000000 sensorId ...
+   The sensor id was read as 1 (the second marker) instead of 0.
+
+ * IGatekeeper::enroll reply: 00000000 | 01000000 present | 54000000 size |
+   00000000 status | 00000000 timeout | secureUserId | 3a000000 len | handle.
+   A valid 58 byte password handle was reported as "did not carry a password
+   handle", so no auth token could be minted and the enroll went out with an
+   empty one.
+
+ * ISession::enroll(HardwareAuthToken) was written without the leading marker
+   (and without one for the nested Timestamp), so the HAL parsed the challenge
+   as the parcelable size, returned STATUS_BAD_VALUE and the transaction
+   failed with status -22.
+
+Read and write the markers in getSensorProps, the two gatekeeper responses,
+and the HardwareAuthToken in both directions. With this the gatekeeper hands
+back a real token and the HAL accepts ISession::enroll.
+
+Upstream-Status: Pending [FuriLabs/biomd, to be proposed]
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+ src/fingerprint_binder_aidl.c | 36 +++++++++++++++++++++++++++++-------
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+--- a/src/fingerprint_binder_aidl.c
++++ b/src/fingerprint_binder_aidl.c
+@@ -378,16 +378,22 @@
+ 
+     mac_len = hat->mac_len;
+ 
+-    /* 4 size + 8 challenge + 8 user + 8 authenticator + 4 type + 12 timestamp
+-     * + 4 mac count + the padded mac itself */
+-    size = (gint32)(48 + ((mac_len + 3) & ~(gsize)3));
++    /* 4 size + 8 challenge + 8 user + 8 authenticator + 4 type
++     * + 16 timestamp (4 non-null marker + 4 size + 8 value)
++     * + 4 mac count + the padded mac itself. The size counts from its own field
++     * and does not include the non-null marker in front of it. */
++    size = (gint32)(52 + ((mac_len + 3) & ~(gsize)3));
+ 
++    /* The token is a non-null parcelable argument */
++    gbinder_writer_append_int32(writer, 1);
+     gbinder_writer_append_int32(writer, size);
+     gbinder_writer_append_int64(writer, hat->challenge);
+     gbinder_writer_append_int64(writer, hat->user_id);
+     gbinder_writer_append_int64(writer, hat->authenticator_id);
+     gbinder_writer_append_int32(writer, hat->authenticator_type);
+ 
++    /* Timestamp, a non-null parcelable field of its own */
++    gbinder_writer_append_int32(writer, 1);
+     gbinder_writer_append_int32(writer, TIMESTAMP_PARCELABLE_SIZE);
+     gbinder_writer_append_int64(writer, hat->timestamp_ms);
+ 
+@@ -397,17 +403,21 @@
+ static gboolean
+ fingerprint_aidl_read_auth_token(GBinderReader* reader, AidlHardwareAuthToken* hat)
+ {
+-    gint32 parcelable_size = 0, timestamp_size = 0;
++    gint32 present = 0, parcelable_size = 0, ts_present = 0, timestamp_size = 0;
+     const void* mac;
+     gsize mac_len = 0;
+ 
+     memset(hat, 0, sizeof(*hat));
+ 
+-    if (!gbinder_reader_read_int32(reader, &parcelable_size) ||
++    /* Both the token and its Timestamp field are non-null parcelables, so each
++     * is preceded by an int32 1 before its own size header */
++    if (!gbinder_reader_read_int32(reader, &present) || !present ||
++        !gbinder_reader_read_int32(reader, &parcelable_size) ||
+         !gbinder_reader_read_int64(reader, &hat->challenge) ||
+         !gbinder_reader_read_int64(reader, &hat->user_id) ||
+         !gbinder_reader_read_int64(reader, &hat->authenticator_id) ||
+         !gbinder_reader_read_int32(reader, &hat->authenticator_type) ||
++        !gbinder_reader_read_int32(reader, &ts_present) || !ts_present ||
+         !gbinder_reader_read_int32(reader, &timestamp_size) ||
+         !gbinder_reader_read_int64(reader, &hat->timestamp_ms))
+         return FALSE;
+@@ -567,7 +577,10 @@
+     if (fingerprint_aidl_reply_ok(reply, status, &reader, "IGatekeeper::enroll")) {
+         /* GatekeeperEnrollResponse { int statusCode; int timeoutMs;
+          *                            long secureUserId; byte[] data; } */
+-        if (gbinder_reader_read_int32(&reader, &parcelable_size) &&
++        gint32 present = 0;
++
++        if (gbinder_reader_read_int32(&reader, &present) && present &&
++            gbinder_reader_read_int32(&reader, &parcelable_size) &&
+             gbinder_reader_read_int32(&reader, &status_code) &&
+             gbinder_reader_read_int32(&reader, &timeout_ms) &&
+             gbinder_reader_read_int64(&reader, &secure_user_id) &&
+@@ -628,7 +641,10 @@
+          * The token arrives structured, so it goes straight into the shape
+          * ISession::enroll wants - no hw_auth_token_t in sight.
+          */
+-        if (gbinder_reader_read_int32(&reader, &parcelable_size) &&
++        gint32 present = 0;
++
++        if (gbinder_reader_read_int32(&reader, &present) && present &&
++            gbinder_reader_read_int32(&reader, &parcelable_size) &&
+             gbinder_reader_read_int32(&reader, &status_code) &&
+             gbinder_reader_read_int32(&reader, &timeout_ms)) {
+ 
+@@ -912,8 +928,14 @@
+                                                 FP_GET_SENSOR_PROPS, req, &status);
+ 
+     if (fingerprint_aidl_reply_ok(reply, status, &reader, "IFingerprint::getSensorProps")) {
++        gint32 props_present = 0, common_present = 0;
++
++        /* SensorProps[] -> each element, and its commonProps field, is a
++         * parcelable: a non-null marker, then the size header, then the fields */
+         if (gbinder_reader_read_int32(&reader, &count) && count > 0 &&
++            gbinder_reader_read_int32(&reader, &props_present) && props_present &&
+             gbinder_reader_read_int32(&reader, &props_size) &&
++            gbinder_reader_read_int32(&reader, &common_present) && common_present &&
+             gbinder_reader_read_int32(&reader, &common_size) &&
+             gbinder_reader_read_int32(&reader, &sensor_id)) {
+             g_debug("IFingerprint::getSensorProps reported %d sensor(s), first id %d",
