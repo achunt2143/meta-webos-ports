@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hunt <achunt@bellsouth.net>
+Date: Sun, 22 Nov 2026 18:07:25 -0500
+Subject: [PATCH] data: do not let a missing CHECKSUM target stop waydroid-net
+
+waydroid-net.sh runs under "set -e" and its last start_iptables rule is
+
+    iptables -t mangle -A POSTROUTING -o waydroid0 -p udp --dport 68 \
+        -j CHECKSUM --checksum-fill
+
+On a kernel built without CONFIG_NETFILTER_XT_TARGET_CHECKSUM that rule fails
+("Warning: Extension CHECKSUM revision 0 not supported, missing kernel
+module?" / "iptables: No chain/target/match by that name"). set -e turns the
+failure into "Failed to setup waydroid-net", the script tears the bridge down
+again and "waydroid container start" aborts with
+
+    RuntimeError: Command failed: % .../waydroid-net.sh start
+
+so the session never starts. The images had downloaded fine; nothing on screen
+says why Android does not come up.
+
+Measured on a Pixel 6a (bluejay), whose prebuilt GKI 6.1 kernel lacks the
+option. With the rule allowed to fail the container starts, Android 13 boots
+and takes a DHCP lease on waydroid0.
+
+The rule is only a workaround for DHCP clients that reject replies carrying a
+partial checksum. Android's client took its lease without it here, and where
+the target exists the rule is still added. The matching delete in
+stop_iptables gets the same treatment so that stopping does not trip on the
+same kernel.
+
+The better fix, where the kernel can be rebuilt, is still to enable
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM, as waydroid-anbox.cfg does for Yocto
+kernels; this keeps Waydroid working on kernels that cannot.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ data/scripts/waydroid-net.sh | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/data/scripts/waydroid-net.sh b/data/scripts/waydroid-net.sh
+index 3ce3910..3936eb9 100755
+--- a/data/scripts/waydroid-net.sh
++++ b/data/scripts/waydroid-net.sh
+@@ -95,7 +95,7 @@ start_iptables() {
+     $IPTABLES_BIN $use_iptables_lock -I FORWARD -i ${LXC_BRIDGE} -j ACCEPT
+     $IPTABLES_BIN $use_iptables_lock -I FORWARD -o ${LXC_BRIDGE} -j ACCEPT
+     $IPTABLES_BIN $use_iptables_lock -t nat -A POSTROUTING -s ${LXC_NETWORK} ! -d ${LXC_NETWORK} -j MASQUERADE
+-    $IPTABLES_BIN $use_iptables_lock -t mangle -A POSTROUTING -o ${LXC_BRIDGE} -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill
++    $IPTABLES_BIN $use_iptables_lock -t mangle -A POSTROUTING -o ${LXC_BRIDGE} -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill || true
+ }
+ 
+ start_nftables() {
+@@ -217,7 +217,7 @@ stop_iptables() {
+     $IPTABLES_BIN $use_iptables_lock -D FORWARD -i ${LXC_BRIDGE} -j ACCEPT
+     $IPTABLES_BIN $use_iptables_lock -D FORWARD -o ${LXC_BRIDGE} -j ACCEPT
+     $IPTABLES_BIN $use_iptables_lock -t nat -D POSTROUTING -s ${LXC_NETWORK} ! -d ${LXC_NETWORK} -j MASQUERADE
+-    $IPTABLES_BIN $use_iptables_lock -t mangle -D POSTROUTING -o ${LXC_BRIDGE} -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill
++    $IPTABLES_BIN $use_iptables_lock -t mangle -D POSTROUTING -o ${LXC_BRIDGE} -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill || true
+     if [ "$LXC_IPV6_NAT" = "true" ]; then
+         $IP6TABLES_BIN $use_iptables_lock -t nat -D POSTROUTING -s ${LXC_IPV6_NETWORK} ! -d ${LXC_IPV6_NETWORK} -j MASQUERADE
+     fi
+-- 
+2.53.0
+
