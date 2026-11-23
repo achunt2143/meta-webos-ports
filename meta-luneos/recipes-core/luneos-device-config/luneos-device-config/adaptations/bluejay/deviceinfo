@@ -16,6 +16,9 @@
 #   - The flash LED has no /sys/class/leds node (an LM3644 behind Google's LWIS
 #     camera framework, switched only by the camera HAL), so nothing can be
 #     derived: the override at the end of this file names the bridge instead.
+#   - The Android 16 image has no /product/etc/build.prop, so ro.product.product.*
+#     is empty, and Google's camera HAL reads it to build the EXIF header of
+#     every JPEG (see the override at the end of this file).
 #
 # The file exists so luneos-device-config logs "using adaptation bluejay"
 # rather than "no adaptation for 'bluejay'", which would be misleading when
@@ -28,3 +31,18 @@
 # because of it. The halium-torch-bridge unit starts only when that line is in
 # /etc/nyx.conf, so this is the one place that decides.
 deviceinfo_torch_sysfs_path="/run/torch-bridge/switch"
+
+# The product partition's identity, which the GSI does not define.
+#
+# Google's camera HAL (Lyric) builds the EXIF Make and Model of a JPEG from
+# ro.product.product.manufacturer and ro.product.product.model, through its
+# PropertyProxy. With them empty, "CompressJpeg failed ... Failed to get make
+# from system properties" and the still capture produces no buffer: the HAL
+# never sends the shutter, and Camera2Client times out ("Timed out waiting for
+# shutter notification") and takes the camera down. It hits every capture that
+# takes the HAL's snapshot path: the front camera (no flash) always, the back
+# one whenever the flash mode is "off". The properties are write-once, and
+# start-android-hals.sh sets these before it starts any Android service.
+#
+# One space-separated list, hence Pixel_6a: the vendor's own model is "Pixel 6a".
+deviceinfo_android_props="ro.product.product.brand=google ro.product.product.device=bluejay ro.product.product.manufacturer=Google ro.product.product.model=Pixel_6a ro.product.product.name=bluejay"
