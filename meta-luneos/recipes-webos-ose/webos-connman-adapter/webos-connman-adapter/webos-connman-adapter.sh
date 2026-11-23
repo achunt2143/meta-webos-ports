@@ -24,5 +24,8 @@ fi
 
 if ! grep -qs qemu /etc/hostname ; then
     sleep 5
-    /sbin/modprobe cdc_ether
+    # The module may live outside /lib/modules (Halium: /vendor_dlkm/lib/modules), where
+    # modprobe cannot find it. That must not fail the unit: ExecStartPost failing makes
+    # systemd kill the adapter and restart it every 5 s, for ever.
+    /sbin/modprobe cdc_ether || true
 fi
