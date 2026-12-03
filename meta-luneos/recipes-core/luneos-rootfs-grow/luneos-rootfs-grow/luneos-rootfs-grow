@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Give a loop-mounted rootfs.img room. The Halium-style image is a file on userdata mounted as /, built
+# only a little larger than its content (3.2 GB, 80% full on the Pixel 6a), while userdata has ~100 GB free.
+# When / has less than ROOTFS_MIN_FREE_MB free, extend the file by ROOTFS_STEP_MB and grow the ext4 online
+# (losetup -c, resize2fs), as long as userdata keeps ROOTFS_KEEP_USERDATA_MB free and the image stays under
+# ROOTFS_MAX_MB. Settings can be overridden in /etc/default/luneos-rootfs-grow.
+set -u
+IMG=/userdata/rootfs.img
+MIN_FREE_MB=1024
+STEP_MB=2048
+MAX_MB=16384
+KEEP_USERDATA_MB=8192
+[ -r /etc/default/luneos-rootfs-grow ] && . /etc/default/luneos-rootfs-grow
+ROOTFS_IMG=${ROOTFS_IMG:-$IMG}
+
+log() { echo "luneos-rootfs-grow: $*"; }
+
+dev=$(awk '$2 == "/" && $1 ~ /^\/dev\/loop/ { d = $1 } END { print d }' /proc/mounts)
+[ -n "$dev" ] || { log "/ is not on a loop device, nothing to do"; exit 0; }
+back=$(losetup "$dev" 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')
+[ "$back" = "$ROOTFS_IMG" ] || { log "/ is backed by '$back', not $ROOTFS_IMG: leaving it"; exit 0; }
+
+free_mb=$(df -m / | awk 'NR == 2 { print $4 }')
+[ "$free_mb" -lt "${ROOTFS_MIN_FREE_MB:-$MIN_FREE_MB}" ] || { log "$free_mb MiB free, enough"; exit 0; }
+
+cur_mb=$(( $(stat -c %s "$ROOTFS_IMG") / 1048576 ))
+want_mb=$(( cur_mb + ${ROOTFS_STEP_MB:-$STEP_MB} ))
+max_mb=${ROOTFS_MAX_MB:-$MAX_MB}
+[ "$want_mb" -le "$max_mb" ] || want_mb=$max_mb
+[ "$want_mb" -gt "$cur_mb" ] || { log "already at the limit ($cur_mb MiB)"; exit 0; }
+
+ud_free=$(df -m /userdata | awk 'NR == 2 { print $4 }')
+[ $(( ud_free - (want_mb - cur_mb) )) -ge "${ROOTFS_KEEP_USERDATA_MB:-$KEEP_USERDATA_MB}" ] || {
+    log "userdata has $ud_free MiB free, not growing by $(( want_mb - cur_mb )) MiB"; exit 0; }
+command -v resize2fs >/dev/null 2>&1 || { log "resize2fs is missing (package e2fsprogs-resize2fs)"; exit 1; }
+
+log "growing $ROOTFS_IMG from $cur_mb to $want_mb MiB ($free_mb MiB were free)"
+fallocate -l "${want_mb}M" "$ROOTFS_IMG" && losetup -c "$dev" && resize2fs "$dev" || { log "FAILED"; exit 1; }
+log "now $(df -m / | awk 'NR == 2 { print $4 }') MiB free"

@@ -164,6 +164,7 @@ LIBHYBRIS_RDEPENDS = " \
     android-system \
     halium-udev-rules \
     qbootctl \
+    luneos-rootfs-grow \
     android-system-compat \
     android-tools \
     android-tools-adbd \

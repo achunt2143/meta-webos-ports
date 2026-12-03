@@ -1,0 +1,11 @@
+[Unit]
+Description=Grow the loop-mounted rootfs.img when it is nearly full
+ConditionPathExists=/userdata/rootfs.img
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/luneos-rootfs-grow
+
+[Install]
+WantedBy=multi-user.target
