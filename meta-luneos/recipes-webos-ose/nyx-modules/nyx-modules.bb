@@ -24,7 +24,7 @@ RDEPENDS:${PN} += "nyx-conf"
 # carries none.
 SRCREV = "633e23e5452fc7f2ae8a14885386e659b32baef5"
 
-PR = "r58"
+PR = "r59"
 
 EXTRA_OECMAKE += "\
     -DDISTRO_VERSION:STRING='${DISTRO_VERSION}' \
@@ -79,6 +79,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 # in the fork alongside them.
 SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
     file://0001-led_controller-drive-bl_power-as-well-as-brightness.patch \
+    file://0002-haptics-drive-force-feedback-devices-that-only-do-FF_PERIODIC.patch \
 "
 
 do_install:append:tenderloin-halium() {
