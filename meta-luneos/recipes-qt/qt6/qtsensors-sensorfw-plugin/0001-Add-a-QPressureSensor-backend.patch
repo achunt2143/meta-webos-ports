@@ -1,0 +1,184 @@
+From 17303451c3006120287206bb39c34314f3f16139 Mon Sep 17 00:00:00 2001
+From: Andrew Hunt <achunt@bellsouth.net>
+Date: Mon, 23 Nov 2026 10:31:53 -0500
+Subject: [PATCH] Add a QPressureSensor backend
+
+sensorfw already serves a pressure sensor (pressuresensor, in pascals, fed by
+the Android sensors HAL's barometer through the hybris pressure adaptor), but
+this plugin had no backend for it, so Qt applications asked for a
+QPressureSensor and got "no sensor" on every device that has a barometer.
+
+SensorfwPressureSensor is modelled on SensorfwLightSensor: one unsigned value
+and its timestamp per pressureChanged(), no unit conversion because sensorfw
+and QPressureReading both use pascals, output ranges from the daemon. It is
+registered in main.cpp, listed in the CMake and qmake projects, and made the
+default QPressureSensor in Sensors.conf.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt             |  1 +
+ Sensors.conf               |  1 +
+ main.cpp                   |  3 +++
+ sensorfw.pri               |  4 +++-
+ sensorfwpressuresensor.cpp | 49 ++++++++++++++++++++++++++++++++++++++
+ sensorfwpressuresensor.h   | 32 +++++++++++++++++++++++++
+ 6 files changed, 89 insertions(+), 1 deletion(-)
+ create mode 100644 sensorfwpressuresensor.cpp
+ create mode 100644 sensorfwpressuresensor.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7f318a3..c10fa41 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,7 @@ qt_add_library(qtsensors_sensorfw MODULE
+     sensorfwlightsensor.cpp sensorfwlightsensor.h
+     sensorfwmagnetometer.cpp sensorfwmagnetometer.h
+     sensorfworientationsensor.cpp sensorfworientationsensor.h
++    sensorfwpressuresensor.cpp sensorfwpressuresensor.h
+     sensorfwproximitysensor.cpp sensorfwproximitysensor.h
+     sensorfwrotationsensor.cpp sensorfwrotationsensor.h
+     sensorfwsensorbase.cpp sensorfwsensorbase.h
+diff --git a/Sensors.conf b/Sensors.conf
+index b3db5ff..d766776 100644
+--- a/Sensors.conf
++++ b/Sensors.conf
+@@ -11,3 +11,4 @@ QLightSensor=sensorfw.lightsensor
+ QIRProximitySensor=sensorfw.irproximitysensor
+ QGyroscope=sensorfw.gyroscope
+ QLidSensor=sensorfw.lidsensor
++QPressureSensor=sensorfw.pressuresensor
+diff --git a/main.cpp b/main.cpp
+index 9e8b6ac..493c309 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -13,6 +13,7 @@
+ #include "sensorfwgyroscope.h"
+ #include "sensorfwlightsensor.h"
+ #include "sensorfwlidsensor.h"
++#include "sensorfwpressuresensor.h"
+ 
+ #include <QtSensors/qsensorplugin.h>
+ #include <QtSensors/qsensorbackend.h>
+@@ -68,6 +69,8 @@ public:
+             return new SensorfwLightSensor(sensor);
+         if (sensor->identifier() == SensorfwIrProximitySensor::id)
+             return new SensorfwIrProximitySensor(sensor);
++        if (sensor->identifier() == SensorfwPressureSensor::id)
++            return new SensorfwPressureSensor(sensor);
+         return 0;
+     }
+ };
+diff --git a/sensorfw.pri b/sensorfw.pri
+index ce8e3ab..bd62782 100644
+--- a/sensorfw.pri
++++ b/sensorfw.pri
+@@ -10,7 +10,8 @@ HEADERS += sensorfwsensorbase.h \
+     sensorfwtapsensor.h    \
+     sensorfwlightsensor.h  \
+     sensorfwirproximitysensor.h \
+-    sensorfwlidsensor.h
++    sensorfwlidsensor.h \
++    sensorfwpressuresensor.h
+ 
+ SOURCES += sensorfwsensorbase.cpp \
+     sensorfwaccelerometer.cpp \
+@@ -25,4 +26,5 @@ SOURCES += sensorfwsensorbase.cpp \
+     sensorfwtapsensor.cpp \
+     sensorfwlightsensor.cpp \
+     sensorfwlidsensor.cpp \
++    sensorfwpressuresensor.cpp \
+     main.cpp
+diff --git a/sensorfwpressuresensor.cpp b/sensorfwpressuresensor.cpp
+new file mode 100644
+index 0000000..93f8055
+--- /dev/null
++++ b/sensorfwpressuresensor.cpp
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "sensorfwpressuresensor.h"
++
++char const * const SensorfwPressureSensor::id("sensorfw.pressuresensor");
++
++SensorfwPressureSensor::SensorfwPressureSensor(QSensor *sensor)
++    : SensorfwSensorBase(sensor)
++    , m_initDone(false)
++{
++    init();
++    setDescription(QLatin1String("ambient pressure in pascals (Pa)"));
++    setRanges();
++    setReading<QPressureReading>(&m_reading);
++    sensor->setDataRate(5);//set a default rate
++}
++
++void SensorfwPressureSensor::slotDataAvailable(const Unsigned& data)
++{
++    // sensorfw reports pascals, as QPressureReading wants them
++    m_reading.setPressure(data.UnsignedData().value_);
++    m_reading.setTimestamp(data.UnsignedData().timestamp_);
++    newReadingAvailable();
++}
++
++bool SensorfwPressureSensor::doConnect()
++{
++    Q_ASSERT(m_sensorInterface);
++    return QObject::connect(m_sensorInterface, SIGNAL(pressureChanged(Unsigned)),
++                            this, SLOT(slotDataAvailable(Unsigned)));
++}
++
++QString SensorfwPressureSensor::sensorName() const
++{
++    return "pressuresensor";
++}
++
++void SensorfwPressureSensor::init()
++{
++    m_initDone = false;
++    initSensor<PressureSensorChannelInterface>(m_initDone);
++}
++
++void SensorfwPressureSensor::start()
++{
++    if (reinitIsNeeded)
++        init();
++    SensorfwSensorBase::start();
++}
+diff --git a/sensorfwpressuresensor.h b/sensorfwpressuresensor.h
+new file mode 100644
+index 0000000..341d9fa
+--- /dev/null
++++ b/sensorfwpressuresensor.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++
++#ifndef SENSORFWPRESSURESENSOR_H
++#define SENSORFWPRESSURESENSOR_H
++
++#include "sensorfwsensorbase.h"
++#include <QtSensors/qpressuresensor.h>
++
++#include <pressuresensor_i.h>
++
++
++class SensorfwPressureSensor : public SensorfwSensorBase
++{
++    Q_OBJECT
++
++public:
++    static char const * const id;
++    SensorfwPressureSensor(QSensor *sensor);
++protected:
++    bool doConnect() override;
++    QString sensorName() const override;
++    void start() override;
++    virtual void init();
++private:
++    QPressureReading m_reading;
++    bool m_initDone;
++private slots:
++    void slotDataAvailable(const Unsigned& data);
++};
++
++#endif

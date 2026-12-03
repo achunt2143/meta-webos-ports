@@ -22,7 +22,10 @@ inherit webos_ports_repo
 inherit qt6-cmake
 inherit webos_cmake
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE};"
+# 0001: the QPressureSensor backend (sensorfw serves the barometer, the plugin had no backend for it).
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}; \
+    file://0001-Add-a-QPressureSensor-backend.patch \
+"
 
 do_install:append() {
     if [ "${sysconfdir}" != "${OE_QMAKE_PATH_QT_SETTINGS}" ] ; then
