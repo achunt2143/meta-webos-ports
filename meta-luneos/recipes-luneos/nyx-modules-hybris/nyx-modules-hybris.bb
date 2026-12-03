@@ -31,7 +31,7 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 COMPATIBLE_MACHINE = "^halium$"
 
 PV = "0.1.0-2+git"
-PR = "r17"
+PR = "r18"
 SRCREV = "d01ea62554e388d480cf182116350195217448fd"
 
 inherit webos_ports_repo
@@ -41,6 +41,9 @@ inherit pkgconfig
 inherit webos_nyx_module_provider
 require recipes-webos-ose/nyx-modules/nyx-modules-machines.inc
 
-SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE}"
+# 0001: the AIDL IGnss backend, for vendors (Android 14+) that offer no HIDL GNSS service.
+SRC_URI = "${WEBOS_PORTS_GIT_REPO_COMPLETE} \
+    file://0001-gps-add-an-AIDL-IGnss-backend-for-vendors-without-th.patch \
+"
 
 FILES:${PN} += "${libdir}/nyx/modules/*"

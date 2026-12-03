@@ -1,0 +1,919 @@
+From 55e3eac00dd73e39e619b6d33fa8db27748e634e Mon Sep 17 00:00:00 2001
+From: Andrew Hunt <achunt@bellsouth.net>
+Date: Mon, 23 Nov 2026 10:43:33 -0500
+Subject: [PATCH] gps: add an AIDL IGnss backend for vendors without the HIDL
+ one
+
+From Android 14 a vendor offers no HIDL GNSS service, only the AIDL
+android.hardware.gnss.IGnss on /dev/binder, so gnss_binder_init() found nothing
+and the location service logged NYXGPS_NO_HAL (Pixel 6a, Android 16 vendor,
+IGnss version 3, Broadcom BCM4776).
+
+gnss_aidl.c is a second backend behind the same seam (gnss_binder.h): it binds
+the AIDL service, registers an IGnssCallback local object, starts the satellite
+and NMEA callbacks that version 3 made opt-in, and translates the callbacks and
+the core calls (start, stop, position mode, time and location injection, aiding
+data). gnss_binder_init() tries the HIDL service first, as before, and falls back
+to it; while it is bound every core call is handed to it. The assistance
+extensions are not carried over and report as unavailable.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/gps/CMakeLists.txt |   2 +-
+ src/gps/gnss_aidl.c    | 689 +++++++++++++++++++++++++++++++++++++++++
+ src/gps/gnss_aidl.h    |  47 +++
+ src/gps/gnss_binder.c  |  46 ++-
+ 4 files changed, 781 insertions(+), 3 deletions(-)
+ create mode 100644 src/gps/gnss_aidl.c
+ create mode 100644 src/gps/gnss_aidl.h
+
+diff --git a/src/gps/CMakeLists.txt b/src/gps/CMakeLists.txt
+index 29f888e..7cf9d71 100644
+--- a/src/gps/CMakeLists.txt
++++ b/src/gps/CMakeLists.txt
+@@ -33,6 +33,6 @@ webos_add_compiler_flags(ALL ${GLIBUTIL_CFLAGS_OTHER})
+ # so this has to build nyxGpsMain.module exactly as nyx-modules' serial module
+ # does. The two never coexist: NYXMOD_OW_GPS selects one or the other.
+ webos_build_nyx_module(GpsMain
+-                       SOURCES gps.c gnss_binder.c
++                       SOURCES gps.c gnss_binder.c gnss_aidl.c
+                        LIBRARIES ${GLIB2_LDFLAGS} ${PMLOG_LDFLAGS} ${NYXLIB_LDFLAGS}
+                                  ${GBINDER_LDFLAGS} ${GLIBUTIL_LDFLAGS})
+diff --git a/src/gps/gnss_aidl.c b/src/gps/gnss_aidl.c
+new file mode 100644
+index 0000000..07de392
+--- /dev/null
++++ b/src/gps/gnss_aidl.c
+@@ -0,0 +1,689 @@
++// SPDX-License-Identifier: Apache-2.0
++
++/*
++ * android.hardware.gnss.IGnss (AIDL) client over libgbinder: the backend for
++ * vendors that no longer offer the HIDL service gnss_binder.c speaks.
++ *
++ * From Android 14 a GNSS HAL is an AIDL service on /dev/binder, registered as
++ * "android.hardware.gnss.IGnss/default"; there is no HIDL service on
++ * /dev/hwbinder at all, so the lookup in gnss_binder.c finds nothing and the
++ * location service reported NYXGPS_NO_HAL. gnss_binder_init() now falls back to
++ * this file. Measured on a Pixel 6a (bluejay) with an Android 16 vendor: IGnss
++ * version 3, a Broadcom BCM4776 engine.
++ *
++ * Same seam as the HIDL backend (gnss_binder.h). The values that cross it are
++ * the HIDL @1.0 ones, and AIDL keeps them numerically for everything used here:
++ * GnssStatusValue, GnssConstellationType, the location flags, GnssAidingData,
++ * the position mode and the recurrence.
++ *
++ * Not carried over: the assistance extensions (IAGnss, IAGnssRil, IGnssPsds and
++ * the rest). Each gnss_binder_*_available() tests the HIDL client of its
++ * extension, which stays NULL here, so nyx reports them as not implemented, as
++ * it does for a HIDL HAL without them. A cold start is slower without
++ * assistance data; the engine still works from the sky alone.
++ *
++ * Transaction codes are FIRST_CALL_TRANSACTION plus the method's position in
++ * the frozen .aidl of the interface version (aidl_api/android.hardware.gnss/3/),
++ * which the HAL identifies by its hash, 747fa8b8b4bb55d21f2c42446dd1b31de1dfbeaa.
++ * New AIDL versions append methods, they never renumber, so the codes used below
++ * hold for every version from 1; the three version 3 additions (startSvStatus,
++ * startNmea and their stop counterparts) are only called on a HAL that says it
++ * implements version 3 or later.
++ *
++ * Every non-oneway AIDL reply starts with an exception header, and a parcelable
++ * on the wire is a non-null marker, its own size, then its fields, which
++ * libgbinder's start/finish_parcelable handle. None of the IGnssCallback methods
++ * is oneway, so each is answered with an empty header.
++ */
++
++#include "gnss_aidl.h"
++
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++#include <gbinder.h>
++
++#include <nyx/module/nyx_log.h>
++
++#include "msgid.h"
++
++#define GNSS_AIDL_SERVICE "android.hardware.gnss.IGnss/default"
++#define GNSS_AIDL_IFACE "android.hardware.gnss.IGnss"
++#define GNSS_AIDL_CALLBACK_IFACE "android.hardware.gnss.IGnssCallback"
++
++/* AIDL's generated getInterfaceVersion(): FIRST_CALL_TRANSACTION + 16777214. */
++#define GNSS_AIDL_TX_GET_INTERFACE_VERSION (GBINDER_FIRST_CALL_TRANSACTION + 16777214)
++
++/* IGnss, in declaration order (version 3). */
++enum gnss_aidl_tx {
++	GNSS_AIDL_TX_SET_CALLBACK = 1,
++	GNSS_AIDL_TX_CLOSE = 2,
++	GNSS_AIDL_TX_START = 14,
++	GNSS_AIDL_TX_STOP = 15,
++	GNSS_AIDL_TX_INJECT_TIME = 16,
++	GNSS_AIDL_TX_INJECT_LOCATION = 17,
++	GNSS_AIDL_TX_DELETE_AIDING_DATA = 19,
++	GNSS_AIDL_TX_SET_POSITION_MODE = 20,
++	GNSS_AIDL_TX_START_SV_STATUS = 23,
++	GNSS_AIDL_TX_STOP_SV_STATUS = 24,
++	GNSS_AIDL_TX_START_NMEA = 25,
++	GNSS_AIDL_TX_STOP_NMEA = 26
++};
++
++/* IGnssCallback, in declaration order. */
++enum gnss_aidl_callback_tx {
++	GNSS_AIDL_CB_SET_CAPABILITIES = 1,
++	GNSS_AIDL_CB_STATUS = 2,
++	GNSS_AIDL_CB_SV_STATUS = 3,
++	GNSS_AIDL_CB_LOCATION = 4,
++	GNSS_AIDL_CB_NMEA = 5,
++	GNSS_AIDL_CB_ACQUIRE_WAKELOCK = 6,
++	GNSS_AIDL_CB_RELEASE_WAKELOCK = 7,
++	GNSS_AIDL_CB_SET_SYSTEM_INFO = 8,
++	GNSS_AIDL_CB_REQUEST_TIME = 9,
++	GNSS_AIDL_CB_REQUEST_LOCATION = 10,
++	GNSS_AIDL_CB_SET_SIGNAL_TYPE_CAPABILITIES = 11
++};
++
++/* GnssLocation.HAS_LAT_LONG and HAS_HORIZONTAL_ACCURACY, ElapsedRealtime.HAS_TIMESTAMP_NS */
++#define GNSS_AIDL_HAS_LAT_LONG 0x0001
++#define GNSS_AIDL_HAS_HORIZONTAL_ACCURACY 0x0010
++#define GNSS_AIDL_HAS_TIMESTAMP_NS 0x0001
++
++/* The satellite flags of HIDL @1.0, which is all the seam knows. AIDL adds HAS_CARRIER_FREQUENCY (8). */
++#define GNSS_AIDL_SV_FLAGS_MASK 0x07
++
++typedef struct {
++	GBinderServiceManager *sm;
++	GBinderRemoteObject *remote;
++	GBinderClient *client;
++	GBinderLocalObject *callback_object;
++	gulong death_id;
++
++	/* Fixed buffer: providers_query() hands this pointer out through the nyx API. */
++	char provider_name[128];
++	gboolean bound;
++
++	/* Set from the death handler (binder event thread); the rebind happens on the next init(). */
++	gboolean hal_died;
++
++	/* Interface version the HAL reports, 0 when it did not say. */
++	int version;
++
++	gnss_binder_callbacks callbacks;
++	void *user_data;
++} gnss_aidl_state;
++
++static gnss_aidl_state g_aidl;
++
++/*
++ * Reads the exception header that starts every AIDL reply. TRUE means no
++ * exception. A non-zero one is followed by a message, the (always zero) size of
++ * a remote stack trace and, for EX_SERVICE_SPECIFIC (-8), the HAL's own code.
++ */
++static gboolean gnss_aidl_no_exception(GBinderReader *reader, const char *what)
++{
++	gint32 exception = -1;
++	char *message;
++	gint32 stack = 0, service = 0;
++
++	if (!gbinder_reader_read_int32(reader, &exception)) {
++		nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
++		          "GNSS (AIDL) %s: reply has no exception header", what);
++		return FALSE;
++	}
++
++	if (exception == 0)
++		return TRUE;
++
++	message = gbinder_reader_read_string16(reader);
++	gbinder_reader_read_int32(reader, &stack);
++	if (exception == -8)
++		gbinder_reader_read_int32(reader, &service);
++
++	nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
++	          "GNSS (AIDL) %s: exception %d, service code %d: %s", what, exception,
++	          service, message ? message : "");
++	g_free(message);
++
++	return FALSE;
++}
++
++/* Calls an IGnss method whose reply is only the exception header. Takes req (may be NULL). */
++static gboolean gnss_aidl_call(guint32 code, GBinderLocalRequest *req, const char *what)
++{
++	GBinderRemoteReply *reply;
++	int status = -1;
++	gboolean ok = FALSE;
++
++	if (!g_aidl.client) {
++		if (req)
++			gbinder_local_request_unref(req);
++		return FALSE;
++	}
++
++	reply = gbinder_client_transact_sync_reply(g_aidl.client, code, req, &status);
++	if (req)
++		gbinder_local_request_unref(req);
++
++	if (reply) {
++		GBinderReader reader;
++
++		gbinder_remote_reply_init_reader(reply, &reader);
++		ok = status == GBINDER_STATUS_OK && gnss_aidl_no_exception(&reader, what);
++		gbinder_remote_reply_unref(reply);
++	}
++
++	if (status != GBINDER_STATUS_OK)
++		nyx_error(MSGID_NYX_HYBRIS_GPS_TRANSACT_ERR, 0,
++		          "GNSS (AIDL) %s failed, binder status %d", what, status);
++
++	return ok;
++}
++
++static void gnss_aidl_death_handler(GBinderRemoteObject *obj, void *user_data)
++{
++	(void) obj;
++	(void) user_data;
++
++	/*
++	 * Binder event thread: only record it. cleanup() unrefs the very objects
++	 * this callback arrived through, so the teardown waits for the next init().
++	 */
++	g_aidl.hal_died = TRUE;
++
++	nyx_error(MSGID_NYX_HYBRIS_GPS_HAL_DIED, 0, "GNSS (AIDL) HAL died");
++}
++
++/*
++ * One GnssSvInfo element, as the parcelable's own reader sees it:
++ * svid, constellation, cN0Dbhz, [basebandCN0DbHz,] elevationDegrees,
++ * azimuthDegrees, carrierFrequencyHz, svFlag. The baseband C/N0 came with
++ * version 2; the element carries its size, so a version 1 element is the one
++ * that is four bytes shorter after the first three fields.
++ */
++static gboolean gnss_aidl_read_sv(GBinderReader *list, gnss_binder_sv_info *sv)
++{
++	GBinderReader e;
++	gboolean non_null = FALSE;
++	gint32 svid = 0, constellation = 0, flags = 0;
++	gfloat cn0 = 0, baseband = 0, elevation = 0, azimuth = 0;
++	gint64 carrier = 0;
++
++	if (!gbinder_reader_start_parcelable(list, &e, &non_null) || !non_null)
++		return FALSE;
++
++	gbinder_reader_read_int32(&e, &svid);
++	gbinder_reader_read_int32(&e, &constellation);
++	gbinder_reader_read_float(&e, &cn0);
++	if (gbinder_reader_bytes_remaining(&e) >= 24)
++		gbinder_reader_read_float(&e, &baseband);
++	gbinder_reader_read_float(&e, &elevation);
++	gbinder_reader_read_float(&e, &azimuth);
++	gbinder_reader_read_int64(&e, &carrier);
++	gbinder_reader_read_int32(&e, &flags);
++	gbinder_reader_finish_parcelable(&e);
++
++	sv->svid = (int16_t) svid;
++	sv->constellation = (uint8_t) constellation;
++	sv->c_n0_dbhz = cn0;
++	sv->elevation = elevation;
++	sv->azimuth = azimuth;
++	sv->flags = (uint8_t) (flags & GNSS_AIDL_SV_FLAGS_MASK);
++
++	return TRUE;
++}
++
++/* GnssLocation: flags, nine doubles, timestampMillis, then ElapsedRealtime (not needed). */
++static gboolean gnss_aidl_read_location(GBinderReader *args, gnss_binder_location *loc)
++{
++	GBinderReader l;
++	gboolean non_null = FALSE;
++	gint32 flags = 0;
++	gdouble latitude = 0, longitude = 0, altitude = 0, speed = 0, bearing = 0;
++	gdouble horizontal = 0, vertical = 0, speed_accuracy, bearing_accuracy;
++	gint64 timestamp = 0;
++
++	if (!gbinder_reader_start_parcelable(args, &l, &non_null) || !non_null)
++		return FALSE;
++
++	gbinder_reader_read_int32(&l, &flags);
++	gbinder_reader_read_double(&l, &latitude);
++	gbinder_reader_read_double(&l, &longitude);
++	gbinder_reader_read_double(&l, &altitude);
++	gbinder_reader_read_double(&l, &speed);
++	gbinder_reader_read_double(&l, &bearing);
++	gbinder_reader_read_double(&l, &horizontal);
++	gbinder_reader_read_double(&l, &vertical);
++	gbinder_reader_read_double(&l, &speed_accuracy);
++	gbinder_reader_read_double(&l, &bearing_accuracy);
++	gbinder_reader_read_int64(&l, &timestamp);
++	gbinder_reader_finish_parcelable(&l);
++
++	loc->flags = (uint16_t) flags;
++	loc->latitude = latitude;
++	loc->longitude = longitude;
++	loc->altitude = altitude;
++	loc->speed = (float) speed;
++	loc->bearing = (float) bearing;
++	loc->horizontal_accuracy = (float) horizontal;
++	loc->vertical_accuracy = (float) vertical;
++	loc->timestamp = timestamp;
++
++	return TRUE;
++}
++
++static GBinderLocalReply *gnss_aidl_callback_handler(GBinderLocalObject *obj,
++        GBinderRemoteRequest *req, guint code, guint flags, int *status,
++        void *user_data)
++{
++	/* A copy: cleanup() may zero the originals while a transaction is in flight. */
++	gnss_binder_callbacks cbs = g_aidl.callbacks;
++	void *cb_data = g_aidl.user_data;
++	const char *iface = gbinder_remote_request_interface(req);
++	GBinderReader reader;
++
++	(void) flags;
++	(void) user_data;
++
++	if (g_strcmp0(iface, GNSS_AIDL_CALLBACK_IFACE) != 0) {
++		*status = GBINDER_STATUS_FAILED;
++		return NULL;
++	}
++
++	gbinder_remote_request_init_reader(req, &reader);
++
++	switch (code) {
++	case GNSS_AIDL_CB_SET_CAPABILITIES: {
++		gint32 capabilities = 0;
++
++		gbinder_reader_read_int32(&reader, &capabilities);
++		if (cbs.set_capabilities_cb)
++			cbs.set_capabilities_cb((uint32_t) capabilities, cb_data);
++		break;
++	}
++
++	case GNSS_AIDL_CB_STATUS: {
++		gint32 value = 0;
++
++		gbinder_reader_read_int32(&reader, &value);
++		if (cbs.status_cb)
++			cbs.status_cb((uint16_t) value, cb_data);
++		break;
++	}
++
++	case GNSS_AIDL_CB_SV_STATUS: {
++		gnss_binder_sv_status sv_status;
++		gint32 count = 0, i;
++
++		memset(&sv_status, 0, sizeof(sv_status));
++		gbinder_reader_read_int32(&reader, &count);
++
++		for (i = 0; i < count; i++) {
++			gnss_binder_sv_info sv;
++
++			if (!gnss_aidl_read_sv(&reader, &sv))
++				break;
++			/* The seam holds fewer than a HAL may report; the rest are dropped. */
++			if (sv_status.num_svs < GNSS_BINDER_MAX_SVS)
++				sv_status.sv_list[sv_status.num_svs++] = sv;
++		}
++
++		if (cbs.sv_status_cb)
++			cbs.sv_status_cb(&sv_status, cb_data);
++		break;
++	}
++
++	case GNSS_AIDL_CB_LOCATION: {
++		gnss_binder_location location;
++
++		if (gnss_aidl_read_location(&reader, &location) && cbs.location_cb)
++			cbs.location_cb(&location, cb_data);
++		break;
++	}
++
++	case GNSS_AIDL_CB_NMEA: {
++		gint64 timestamp = 0;
++		char *nmea;
++
++		gbinder_reader_read_int64(&reader, &timestamp);
++		/* @utf8InCpp is how the C++ backend holds it; on the wire it is a UTF-16 string. */
++		nmea = gbinder_reader_read_string16(&reader);
++		if (nmea && cbs.nmea_cb)
++			cbs.nmea_cb(timestamp, nmea, (int) strlen(nmea), cb_data);
++		g_free(nmea);
++		break;
++	}
++
++	case GNSS_AIDL_CB_ACQUIRE_WAKELOCK:
++		if (cbs.acquire_wakelock_cb)
++			cbs.acquire_wakelock_cb(cb_data);
++		break;
++
++	case GNSS_AIDL_CB_RELEASE_WAKELOCK:
++		if (cbs.release_wakelock_cb)
++			cbs.release_wakelock_cb(cb_data);
++		break;
++
++	case GNSS_AIDL_CB_SET_SYSTEM_INFO: {
++		GBinderReader info;
++		gboolean non_null = FALSE;
++
++		/* GnssSystemInfo { int yearOfHw; String name; }: nothing in the seam takes it, so it is logged. */
++		if (gbinder_reader_start_parcelable(&reader, &info, &non_null) && non_null) {
++			gint32 year = 0;
++			char *name;
++
++			gbinder_reader_read_int32(&info, &year);
++			name = gbinder_reader_read_string16(&info);
++			gbinder_reader_finish_parcelable(&info);
++			nyx_info(MSGID_NYX_HYBRIS_GPS_HAL_FOUND, 0, "GNSS engine: %s (hardware year %d)",
++			         name ? name : "?", year);
++			g_free(name);
++		}
++		break;
++	}
++
++	case GNSS_AIDL_CB_REQUEST_TIME:
++		if (cbs.request_utc_time_cb)
++			cbs.request_utc_time_cb(cb_data);
++		break;
++
++	case GNSS_AIDL_CB_REQUEST_LOCATION:
++	case GNSS_AIDL_CB_SET_SIGNAL_TYPE_CAPABILITIES:
++		/* No equivalent in nyx's GPS API; answered, not acted on. */
++		break;
++
++	default:
++		*status = GBINDER_STATUS_FAILED;
++		return NULL;
++	}
++
++	return gbinder_local_reply_append_int32(gbinder_local_object_new_reply(obj), 0); /* EX_NONE */
++}
++
++static gboolean gnss_aidl_register_callback(void)
++{
++	GBinderLocalRequest *req;
++
++	if (!g_aidl.client || !g_aidl.callback_object)
++		return FALSE;
++
++	req = gbinder_client_new_request(g_aidl.client);
++	gbinder_local_request_append_local_object(req, g_aidl.callback_object);
++
++	return gnss_aidl_call(GNSS_AIDL_TX_SET_CALLBACK, req, "setCallback");
++}
++
++/* getInterfaceVersion(): exception header, then the version. 0 when it cannot be had. */
++static int gnss_aidl_query_version(void)
++{
++	GBinderRemoteReply *reply;
++	GBinderReader reader;
++	int status = -1;
++	gint32 version = 0;
++
++	reply = gbinder_client_transact_sync_reply(g_aidl.client,
++	                                           GNSS_AIDL_TX_GET_INTERFACE_VERSION, NULL, &status);
++	if (reply) {
++		gbinder_remote_reply_init_reader(reply, &reader);
++		if (status != GBINDER_STATUS_OK ||
++		    !gnss_aidl_no_exception(&reader, "getInterfaceVersion") ||
++		    !gbinder_reader_read_int32(&reader, &version))
++			version = 0;
++		gbinder_remote_reply_unref(reply);
++	}
++
++	return version;
++}
++
++bool gnss_aidl_active(void)
++{
++	return g_aidl.client != NULL;
++}
++
++bool gnss_aidl_init(const gnss_binder_callbacks *callbacks, void *user_data)
++{
++	GBinderRemoteObject *remote;
++	int status = -1;
++
++	if (!callbacks)
++		return false;
++
++	/* Same rule as the HIDL backend: a binding whose HAL has died is worse than none. */
++	if (g_aidl.hal_died)
++		gnss_aidl_cleanup();
++
++	if (g_aidl.client) {
++		/* Bound already; the HAL keeps the callback object it got, only our function pointers move. */
++		g_aidl.callbacks = *callbacks;
++		g_aidl.user_data = user_data;
++		return true;
++	}
++
++	g_aidl.callbacks = *callbacks;
++	g_aidl.user_data = user_data;
++
++	g_aidl.sm = gbinder_servicemanager_new(GBINDER_DEFAULT_BINDER);
++	if (!g_aidl.sm) {
++		nyx_error(MSGID_NYX_HYBRIS_GPS_NO_SERVICEMANAGER, 0, "Failed to open %s",
++		          GBINDER_DEFAULT_BINDER);
++		return false;
++	}
++
++	/* A HIDL HAL is the common case and simply is not here: say nothing, the caller reports both lookups. */
++	remote = gbinder_servicemanager_get_service_sync(g_aidl.sm, GNSS_AIDL_SERVICE, &status);
++	if (!remote) {
++		gnss_aidl_cleanup();
++		return false;
++	}
++
++	/* get_service_sync returns an autoreleased reference. */
++	g_aidl.remote = gbinder_remote_object_ref(remote);
++	g_aidl.client = gbinder_client_new(g_aidl.remote, GNSS_AIDL_IFACE);
++	if (!g_aidl.client) {
++		nyx_error(MSGID_NYX_HYBRIS_GPS_NO_HAL, 0, "Failed to create GNSS (AIDL) client");
++		gnss_aidl_cleanup();
++		return false;
++	}
++
++	g_aidl.death_id = gbinder_remote_object_add_death_handler(g_aidl.remote,
++	                                                          gnss_aidl_death_handler, NULL);
++
++	g_aidl.callback_object =
++		gbinder_servicemanager_new_local_object(g_aidl.sm, GNSS_AIDL_CALLBACK_IFACE,
++		                                        gnss_aidl_callback_handler, NULL);
++	if (!g_aidl.callback_object) {
++		nyx_error(MSGID_NYX_HYBRIS_GPS_NO_HAL, 0, "Failed to create GNSS (AIDL) callback object");
++		gnss_aidl_cleanup();
++		return false;
++	}
++
++	/* Every interface in the package is @VintfStability, the callback too. */
++	gbinder_local_object_set_stability(g_aidl.callback_object, GBINDER_STABILITY_VINTF);
++
++	g_aidl.version = gnss_aidl_query_version();
++
++	if (!gnss_aidl_register_callback()) {
++		nyx_error(MSGID_NYX_HYBRIS_GPS_SET_CALLBACK_ERR, 0,
++		          "GNSS (AIDL) setCallback was rejected by %s", GNSS_AIDL_SERVICE);
++		gnss_aidl_cleanup();
++		return false;
++	}
++
++	/*
++	 * Version 3 made the satellite and NMEA callbacks opt-in: nothing arrives
++	 * until they are started. nyx has no switch for either, so they run for as
++	 * long as the binding does, as they always did on the HIDL HAL.
++	 */
++	if (g_aidl.version >= 3) {
++		gnss_aidl_call(GNSS_AIDL_TX_START_SV_STATUS, NULL, "startSvStatus");
++		gnss_aidl_call(GNSS_AIDL_TX_START_NMEA, NULL, "startNmea");
++	}
++
++	if (g_aidl.version > 0)
++		snprintf(g_aidl.provider_name, sizeof(g_aidl.provider_name), "%s (AIDL v%d)",
++		         GNSS_AIDL_SERVICE, g_aidl.version);
++	else
++		snprintf(g_aidl.provider_name, sizeof(g_aidl.provider_name), "%s (AIDL)",
++		         GNSS_AIDL_SERVICE);
++	g_aidl.bound = TRUE;
++
++	nyx_info(MSGID_NYX_HYBRIS_GPS_HAL_FOUND, 0, "Using GNSS HAL %s", g_aidl.provider_name);
++
++	return true;
++}
++
++bool gnss_aidl_start(void)
++{
++	return gnss_aidl_call(GNSS_AIDL_TX_START, NULL, "start");
++}
++
++bool gnss_aidl_stop(void)
++{
++	return gnss_aidl_call(GNSS_AIDL_TX_STOP, NULL, "stop");
++}
++
++/* setPositionMode(PositionModeOptions): mode, recurrence, minIntervalMs, preferredAccuracyMeters, preferredTimeMs, lowPowerMode */
++bool gnss_aidl_set_position_mode(uint32_t mode, uint32_t recurrence,
++                                 uint32_t min_interval_ms,
++                                 uint32_t preferred_accuracy_m,
++                                 uint32_t preferred_time_ms)
++{
++	GBinderLocalRequest *req;
++	GBinderWriter writer, options;
++
++	if (!g_aidl.client)
++		return false;
++
++	req = gbinder_client_new_request(g_aidl.client);
++	gbinder_local_request_init_writer(req, &writer);
++	gbinder_writer_start_parcelable(&writer, &options);
++	gbinder_writer_append_int32(&options, (gint32) mode);
++	gbinder_writer_append_int32(&options, (gint32) recurrence);
++	gbinder_writer_append_int32(&options, (gint32) min_interval_ms);
++	gbinder_writer_append_int32(&options, (gint32) preferred_accuracy_m);
++	gbinder_writer_append_int32(&options, (gint32) preferred_time_ms);
++	gbinder_writer_append_bool(&options, FALSE); /* lowPowerMode */
++	gbinder_writer_finish_parcelable(&options);
++
++	return gnss_aidl_call(GNSS_AIDL_TX_SET_POSITION_MODE, req, "setPositionMode");
++}
++
++bool gnss_aidl_inject_time(int64_t time_ms, int64_t time_reference_ms,
++                           int32_t uncertainty_ms)
++{
++	GBinderLocalRequest *req;
++
++	if (!g_aidl.client)
++		return false;
++
++	req = gbinder_client_new_request(g_aidl.client);
++	gbinder_local_request_append_int64(req, time_ms);
++	gbinder_local_request_append_int64(req, time_reference_ms);
++	gbinder_local_request_append_int32(req, uncertainty_ms);
++
++	return gnss_aidl_call(GNSS_AIDL_TX_INJECT_TIME, req, "injectTime");
++}
++
++bool gnss_aidl_inject_location(double latitude, double longitude, float accuracy_m)
++{
++	GBinderLocalRequest *req;
++	GBinderWriter writer, location, elapsed;
++	struct timespec realtime, boottime;
++
++	if (!g_aidl.client)
++		return false;
++
++	clock_gettime(CLOCK_REALTIME, &realtime);
++	clock_gettime(CLOCK_BOOTTIME, &boottime);
++
++	/* The whole GnssLocation goes over, not the three numbers the HIDL call took. */
++	req = gbinder_client_new_request(g_aidl.client);
++	gbinder_local_request_init_writer(req, &writer);
++	gbinder_writer_start_parcelable(&writer, &location);
++	gbinder_writer_append_int32(&location, GNSS_AIDL_HAS_LAT_LONG | GNSS_AIDL_HAS_HORIZONTAL_ACCURACY);
++	gbinder_writer_append_double(&location, latitude);
++	gbinder_writer_append_double(&location, longitude);
++	gbinder_writer_append_double(&location, 0); /* altitudeMeters */
++	gbinder_writer_append_double(&location, 0); /* speedMetersPerSec */
++	gbinder_writer_append_double(&location, 0); /* bearingDegrees */
++	gbinder_writer_append_double(&location, accuracy_m);
++	gbinder_writer_append_double(&location, 0); /* verticalAccuracyMeters */
++	gbinder_writer_append_double(&location, 0); /* speedAccuracyMetersPerSecond */
++	gbinder_writer_append_double(&location, 0); /* bearingAccuracyDegrees */
++	gbinder_writer_append_int64(&location, (int64_t) realtime.tv_sec * 1000 + realtime.tv_nsec / 1000000);
++	gbinder_writer_start_parcelable(&location, &elapsed); /* ElapsedRealtime */
++	gbinder_writer_append_int32(&elapsed, GNSS_AIDL_HAS_TIMESTAMP_NS);
++	gbinder_writer_append_int64(&elapsed, (int64_t) boottime.tv_sec * 1000000000 + boottime.tv_nsec);
++	gbinder_writer_append_double(&elapsed, 0); /* timeUncertaintyNs */
++	gbinder_writer_finish_parcelable(&elapsed);
++	gbinder_writer_finish_parcelable(&location);
++
++	return gnss_aidl_call(GNSS_AIDL_TX_INJECT_LOCATION, req, "injectLocation");
++}
++
++void gnss_aidl_delete_aiding_data(uint32_t flags)
++{
++	GBinderLocalRequest *req;
++
++	if (!g_aidl.client)
++		return;
++
++	/* GnssAidingData is an int-backed enum: the HIDL flag values, unchanged. */
++	req = gbinder_client_new_request(g_aidl.client);
++	gbinder_local_request_append_int32(req, (gint32) flags);
++
++	gnss_aidl_call(GNSS_AIDL_TX_DELETE_AIDING_DATA, req, "deleteAidingData");
++}
++
++const char *gnss_aidl_provider_name(void)
++{
++	return g_aidl.bound ? g_aidl.provider_name : NULL;
++}
++
++void gnss_aidl_cleanup(void)
++{
++	/* Callbacks first, as in the HIDL backend: a transaction may be in flight while we tear down. */
++	memset(&g_aidl.callbacks, 0, sizeof(g_aidl.callbacks));
++	g_aidl.user_data = NULL;
++	g_aidl.bound = FALSE;
++
++	if (g_aidl.client) {
++		/* close() lets a later setCallback() succeed; a dead HAL cannot answer it. */
++		if (!g_aidl.hal_died) {
++			if (g_aidl.version >= 3) {
++				gnss_aidl_call(GNSS_AIDL_TX_STOP_SV_STATUS, NULL, "stopSvStatus");
++				gnss_aidl_call(GNSS_AIDL_TX_STOP_NMEA, NULL, "stopNmea");
++			}
++			gnss_aidl_call(GNSS_AIDL_TX_CLOSE, NULL, "close");
++		}
++		gbinder_client_unref(g_aidl.client);
++		g_aidl.client = NULL;
++	}
++
++	g_aidl.hal_died = FALSE;
++	g_aidl.version = 0;
++
++	if (g_aidl.callback_object) {
++		gbinder_local_object_drop(g_aidl.callback_object);
++		g_aidl.callback_object = NULL;
++	}
++
++	if (g_aidl.remote) {
++		if (g_aidl.death_id) {
++			gbinder_remote_object_remove_handler(g_aidl.remote, g_aidl.death_id);
++			g_aidl.death_id = 0;
++		}
++		gbinder_remote_object_unref(g_aidl.remote);
++		g_aidl.remote = NULL;
++	}
++
++	if (g_aidl.sm) {
++		gbinder_servicemanager_unref(g_aidl.sm);
++		g_aidl.sm = NULL;
++	}
++
++	g_aidl.provider_name[0] = '\0';
++}
+diff --git a/src/gps/gnss_aidl.h b/src/gps/gnss_aidl.h
+new file mode 100644
+index 0000000..6c141ec
+--- /dev/null
++++ b/src/gps/gnss_aidl.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++
++/*
++ * Backend for the AIDL android.hardware.gnss.IGnss, behind the same seam as the
++ * HIDL one in gnss_binder.c. gnss_binder.c owns the public API and hands every
++ * call here while this backend is the one that bound; see the note at the top
++ * of gnss_aidl.c.
++ */
++
++#ifndef _GNSS_AIDL_H_
++#define _GNSS_AIDL_H_
++
++#include "gnss_binder.h"
++
++G_BEGIN_DECLS
++
++/*
++ * Binds android.hardware.gnss.IGnss/default on /dev/binder and registers the
++ * callback object. Returns false when there is no such service, which is the
++ * normal outcome on a HAL that is still HIDL.
++ */
++bool gnss_aidl_init(const gnss_binder_callbacks *callbacks, void *user_data);
++
++/* True once bound, until cleanup. A HAL that died stays "active" so that the
++ * next init() rebinds instead of falling through to the HIDL lookup. */
++bool gnss_aidl_active(void);
++
++bool gnss_aidl_start(void);
++bool gnss_aidl_stop(void);
++bool gnss_aidl_set_position_mode(uint32_t mode, uint32_t recurrence,
++                                 uint32_t min_interval_ms,
++                                 uint32_t preferred_accuracy_m,
++                                 uint32_t preferred_time_ms);
++bool gnss_aidl_inject_time(int64_t time_ms, int64_t time_reference_ms,
++                           int32_t uncertainty_ms);
++bool gnss_aidl_inject_location(double latitude, double longitude,
++                               float accuracy_m);
++void gnss_aidl_delete_aiding_data(uint32_t flags);
++
++/* "android.hardware.gnss.IGnss/default (AIDL v3)", or NULL when not bound. */
++const char *gnss_aidl_provider_name(void);
++
++void gnss_aidl_cleanup(void);
++
++G_END_DECLS
++
++#endif /* _GNSS_AIDL_H_ */
+diff --git a/src/gps/gnss_binder.c b/src/gps/gnss_binder.c
+index 4b0f527..2a1ad92 100644
+--- a/src/gps/gnss_binder.c
++++ b/src/gps/gnss_binder.c
+@@ -42,9 +42,15 @@
+  *
+  * The instance is looked up newest-first so the log names the version actually
+  * in use, which is the first thing anyone debugging a device will want.
++ *
++ * From Android 14 a vendor offers no HIDL GNSS service at all, only the AIDL
++ * android.hardware.gnss.IGnss on /dev/binder. gnss_binder_init() falls back to
++ * gnss_aidl.c for that, and while it is the binding every call below is handed
++ * to it. The HIDL path is untouched and still tried first.
+  */
+ 
+ #include "gnss_binder.h"
++#include "gnss_aidl.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1422,6 +1428,10 @@ bool gnss_binder_init(const gnss_binder_callbacks *callbacks, void *user_data)
+ 	if (!callbacks)
+ 		return false;
+ 
++	/* Bound to the AIDL HAL already: it keeps its own binding, and rebinds it itself. */
++	if (gnss_aidl_active())
++		return gnss_aidl_init(callbacks, user_data);
++
+ 	/*
+ 	 * A binding whose HAL has since died is worse than no binding at all:
+ 	 * every transaction on it fails, yet the early return below would still
+@@ -1459,9 +1469,14 @@ bool gnss_binder_init(const gnss_binder_callbacks *callbacks, void *user_data)
+ 	}
+ 
+ 	if (!gnss_binder_bind_service()) {
+-		nyx_error(MSGID_NYX_HYBRIS_GPS_NO_HAL, 0,
+-		          "No android.hardware.gnss service found on /dev/hwbinder");
+ 		gnss_binder_cleanup();
++
++		/* No HIDL service: an Android 14+ vendor only has the AIDL one, on /dev/binder. */
++		if (gnss_aidl_init(callbacks, user_data))
++			return true;
++
++		nyx_error(MSGID_NYX_HYBRIS_GPS_NO_HAL, 0,
++		          "No android.hardware.gnss service found: no HIDL one on /dev/hwbinder, no AIDL one on /dev/binder");
+ 		return false;
+ 	}
+ 
+@@ -1511,6 +1526,9 @@ bool gnss_binder_init(const gnss_binder_callbacks *callbacks, void *user_data)
+ 
+ bool gnss_binder_start(void)
+ {
++	if (gnss_aidl_active())
++		return gnss_aidl_start();
++
+ 	if (!g_gnss.client)
+ 		return false;
+ 
+@@ -1539,6 +1557,9 @@ bool gnss_binder_start(void)
+ 
+ bool gnss_binder_stop(void)
+ {
++	if (gnss_aidl_active())
++		return gnss_aidl_stop();
++
+ 	if (!g_gnss.client)
+ 		return false;
+ 
+@@ -1553,6 +1574,10 @@ bool gnss_binder_set_position_mode(uint32_t mode, uint32_t recurrence,
+ {
+ 	GBinderLocalRequest *req;
+ 
++	if (gnss_aidl_active())
++		return gnss_aidl_set_position_mode(mode, recurrence, min_interval_ms,
++		                                   preferred_accuracy_m, preferred_time_ms);
++
+ 	if (!g_gnss.client)
+ 		return false;
+ 
+@@ -1571,6 +1596,9 @@ bool gnss_binder_inject_time(int64_t time_ms, int64_t time_reference_ms,
+ {
+ 	GBinderLocalRequest *req;
+ 
++	if (gnss_aidl_active())
++		return gnss_aidl_inject_time(time_ms, time_reference_ms, uncertainty_ms);
++
+ 	if (!g_gnss.client)
+ 		return false;
+ 
+@@ -1587,6 +1615,9 @@ bool gnss_binder_inject_location(double latitude, double longitude,
+ {
+ 	GBinderLocalRequest *req;
+ 
++	if (gnss_aidl_active())
++		return gnss_aidl_inject_location(latitude, longitude, accuracy_m);
++
+ 	if (!g_gnss.client)
+ 		return false;
+ 
+@@ -1602,6 +1633,11 @@ void gnss_binder_delete_aiding_data(uint32_t flags)
+ {
+ 	GBinderLocalRequest *req;
+ 
++	if (gnss_aidl_active()) {
++		gnss_aidl_delete_aiding_data(flags);
++		return;
++	}
++
+ 	if (!g_gnss.client)
+ 		return;
+ 
+@@ -2034,11 +2070,17 @@ bool gnss_binder_get_debug_data(char *dest, size_t dest_len)
+ 
+ const char *gnss_binder_provider_name(void)
+ {
++	if (gnss_aidl_active())
++		return gnss_aidl_provider_name();
++
+ 	return g_gnss.bound ? g_gnss.provider_name : NULL;
+ }
+ 
+ void gnss_binder_cleanup(void)
+ {
++	/* Whichever backend is bound; the other has nothing to release. */
++	gnss_aidl_cleanup();
++
+ 	/*
+ 	 * Clear the callbacks first. Binder callbacks are delivered from
+ 	 * whichever thread runs the main loop the service manager is attached
