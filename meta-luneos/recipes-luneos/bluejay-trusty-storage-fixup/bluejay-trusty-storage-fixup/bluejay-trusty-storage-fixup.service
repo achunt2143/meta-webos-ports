@@ -1,0 +1,13 @@
+[Unit]
+Description=meta-webos - "%n" - clear a stale Trusty data-tier file
+DefaultDependencies=no
+After=android-data.mount
+Before=android-system.service
+
+[Service]
+Type=oneshot
+ExecStart=/lib/systemd/system/scripts/bluejay-trusty-storage-fixup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=basic.target
