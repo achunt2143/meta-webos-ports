@@ -1,0 +1,72 @@
+#!/bin/sh
+# bluejay: do not let the container's init restart storageproxyd mid-use.
+#
+# storageproxyd carries Trusty's secure-storage reads and writes to disk. The
+# vendor's init.gs101.rc starts it with "class early_hal" and then, in
+# "on post-fs-data", does "restart storageproxyd". On stock Android nothing has
+# used secure storage by then. In the container keymint, gatekeeper and the
+# fingerprint HAL are already up (18.5-19.6 s, against a restart at ~23.5 s), so
+# the proxy is killed in the middle of a transaction. Trusty then asserts in
+# block_get_cleared_super, treats that as fatal and takes the kernel with it.
+#
+# It is worse than a crash. The persist tier (/mnt/vendor/persist/ss/0) holds the
+# fingerprint sensor's calibration, its root is recorded in RPMB, and this
+# firmware never recreates it. If the root moves on and the file does not, the
+# fingerprint reader is lost, and only the matching file brings it back.
+#
+# "start" instead of "restart" is a no-op when the proxy is already running.
+# The rc is patched from the vendor's own copy at every boot, so a vendor update
+# is picked up, and bind-mounted, so the vendor partition is never written.
+
+RC=vendor/etc/init/hw/init.gs101.rc
+COMPAT=${TRUSTY_COMPAT:-/proc/device-tree/compatible}
+DATA=${TRUSTY_DATA:-/android/data}
+PERSIST=/mnt/vendor/persist/ss
+PATCHED=${TRUSTY_RUN:-/run}/bluejay-init.gs101.rc
+KMSG=${TRUSTY_KMSG:-/dev/kmsg}
+MOUNTS=${TRUSTY_MOUNTS:-/proc/mounts}
+RESTART='^[[:space:]]*restart[[:space:]][[:space:]]*storageproxyd[[:space:]]*$'
+
+log() { echo "bluejay-trusty-storage: $*"; echo "bluejay-trusty-storage: $*" > "$KMSG"; }
+
+# Generic halium-arm64 rootfs, so identify the device from the device tree.
+tr '\0' '\n' < "$COMPAT" 2>/dev/null | grep -qi 'BLUEJAY' || exit 0
+
+# The restart also covered for these not existing at the proxy's first start on a
+# fresh userdata. Create them now, as init.gs101.rc would. 1000 is Android's
+# "system". Never touch what is already there.
+if grep -q " $DATA " "$MOUNTS"; then
+    [ -d "$DATA/vendor" ] || { mkdir "$DATA/vendor" && chmod 0771 "$DATA/vendor"; }
+    if [ ! -d "$DATA/vendor/ss" ]; then
+        mkdir "$DATA/vendor/ss" && chown 0:1000 "$DATA/vendor/ss" && chmod 0770 "$DATA/vendor/ss"
+    fi
+    if [ ! -e "$DATA/vendor/ss/persist" ] && [ ! -L "$DATA/vendor/ss/persist" ]; then
+        ln -s "$PERSIST" "$DATA/vendor/ss/persist"
+    fi
+else
+    log "WARNING: $DATA is not mounted, secure storage folders not prepared"
+fi
+
+target="$LXC_ROOTFS_PATH/$RC"
+if [ ! -r "$target" ]; then
+    log "WARNING: $RC not found, storageproxyd restart NOT removed"
+    exit 1
+fi
+if ! grep -q "$RESTART" "$target"; then
+    log "no storageproxyd restart in $RC, nothing to do"
+    exit 0
+fi
+
+# init refuses rc files that are writable by group or others.
+if sed "s/$RESTART/    start storageproxyd/" "$target" > "$PATCHED" \
+        && chmod 0644 "$PATCHED" \
+        && ! grep -q "$RESTART" "$PATCHED" \
+        && [ "$(wc -l < "$PATCHED")" = "$(wc -l < "$target")" ] \
+        && mount --bind "$PATCHED" "$target" \
+        && ! grep -q "$RESTART" "$target"; then
+    log "storageproxyd restart removed from $RC"
+    exit 0
+fi
+
+log "WARNING: could not patch $RC, secure storage is at risk this boot"
+exit 1
