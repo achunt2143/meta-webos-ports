@@ -1,21 +1,21 @@
 #!/bin/sh
-# bluejay: Trusty's secure storage app hits an internal consistency
-# assertion trying to use two specific backing files -
+# bluejay: move a stale Trusty data-tier file aside, once per userdata.
+#
+# /data/vendor/ss/0 is Trusty's "td" storage. It is tied to a root recorded in
+# RPMB, so a file left over from another install no longer matches. Moving it
+# aside lets Trusty format a fresh one.
+#
+# NEVER touch /mnt/vendor/persist/ss/0 here, whatever state it is in. That is the
+# "tdp" tier. It holds the fingerprint sensor's calibration, and unlike td this
+# firmware does not recreate it: move it, or put an older copy back after Trusty
+# has written to it, and the fingerprint reader stops working for good. This
+# script used to list it, on the theory that both files were simply stale.
+#
+# The crash that theory came from,
 #     Assert fail: !block_cache_entry_data_is_dirty(entry)
 #         (block_cache.c: block_get_cleared_super: 1536)
-# - which Trusty treats as fatal to the whole secure OS ("panic (caller
-# 0x***): Unclean exit from critical app", "HALT: (reason = 9)"), taking
-# the kernel down with it (SMC_SC_NOP failed -11, "Kernel panic - not
-# syncing: trusty crashed"). See bluejay-audio-blocker-SOLVED and
-# bluejay-trusty-storage-panic-root-cause in project memory for the full
-# trace - this was the actual audio blocker, not tipc/virtio ordering.
-#
-# Both files predate this LuneOS boot (this device's bootloader reports
-# verifiedbootstate=orange/unlocked, and Trusty's own filesystem checks do
-# not tolerate data sealed under a different boot state) and/or carry
-# partial writes from any earlier crashed boot attempt. Once Trusty
-# actually crashes trying to use them there is nothing left they are good
-# for - moving them aside lets Trusty format fresh storage instead.
+# is caused by init restarting storageproxyd while Trusty is using it. The
+# pre-start.d/56-bluejay-trusty-storage hook in this recipe removes that restart.
 #
 # Runs ONCE per userdata, guarded by a stamp file on the data partition.
 #
@@ -70,17 +70,13 @@ if [ -e "$STAMP" ]; then
     exit 0
 fi
 
-# The persist tier is listed for completeness, but it normally is not mounted at
-# its final path this early (mnt-vendor-persist.mount becomes active a couple of
-# seconds after this runs), so in practice only the data tier is touched here.
-for f in /android/data/vendor/ss/0 /mnt/vendor/persist/ss/0; do
-    if [ -f "$f" ]; then
-        # Time-stamped so a second clear cannot overwrite the first one's
-        # leftovers, which are the only copy of those bytes.
-        mv "$f" "$f.stale-pre-luneos.$(date +%s)"
-        echo "bluejay-trusty-storage-fixup: moved aside $f" > /dev/kmsg
-    fi
-done
+f=/android/data/vendor/ss/0
+if [ -f "$f" ]; then
+    # Time-stamped so a second clear cannot overwrite the first one's leftovers,
+    # which are the only copy of those bytes.
+    mv "$f" "$f.stale-pre-luneos.$(date +%s)"
+    echo "bluejay-trusty-storage-fixup: moved aside $f" > /dev/kmsg
+fi
 
 : > "$STAMP"
 echo "bluejay-trusty-storage-fixup: done, will not clear again until the stamp is removed" > /dev/kmsg

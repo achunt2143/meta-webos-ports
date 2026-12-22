@@ -1,7 +1,7 @@
 [Unit]
-Description=meta-webos - "%n" - clear stale Trusty secure-storage files
+Description=meta-webos - "%n" - clear a stale Trusty data-tier file
 DefaultDependencies=no
-After=android-data.mount mnt-vendor-persist.mount
+After=android-data.mount
 Before=android-system.service
 
 [Service]

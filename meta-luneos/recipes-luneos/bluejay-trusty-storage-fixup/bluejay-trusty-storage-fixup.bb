@@ -16,21 +16,15 @@
 #
 # LICENSE@@@
 
-SUMMARY = "bluejay: clear stale Trusty secure-storage files that panic the kernel"
-DESCRIPTION = "Trusty's own storage app hits a block-cache consistency \
-assertion on two specific pre-existing backing files and treats that as \
-fatal to the whole secure OS, which panics the normal-world kernel too. \
-Moves them aside (idempotent, safe every boot) before android-system.service \
-ever starts, so Trusty formats fresh storage instead. See \
-bluejay-audio-blocker-SOLVED in project memory for the full trace - this was \
-the actual, previously-unexplained bluejay audio blocker."
+SUMMARY = "bluejay: keep Trusty secure storage intact in the Android container"
+DESCRIPTION = "Two fixes for Trusty's secure storage. A pre-start hook stops \
+the container's init from restarting storageproxyd while Trusty is using it, \
+which panics the kernel and can cost the phone its fingerprint calibration. A \
+service moves a stale data-tier file aside once per userdata. Neither touches \
+the persist tier (/mnt/vendor/persist/ss/0)."
 LICENSE = "Apache-2.0"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/Apache-2.0;md5=89aea4e17d99a7cacdbeed46a0096b10"
 
-# Depends on this project's own trusty-ipc-before-trusty-virtio module
-# ordering (luneos-bootimg-bluejay overlay/init-gki-modules.diff) actually
-# being what brought Trusty's storage app far enough to hit this in the
-# first place - meaningless on a device where Trusty is not reachable at all.
 # Deliberately no COMPATIBLE_MACHINE. bluejay's rootfs is the generic
 # halium-arm64 one - MACHINE=bluejay builds only the initramfs and boot image -
 # so a machine-scoped recipe is skipped and never reaches the device. The script
@@ -42,3 +36,14 @@ S = "${UNPACKDIR}"
 inherit webos_systemd
 WEBOS_SYSTEMD_SERVICE = "bluejay-trusty-storage-fixup.service"
 WEBOS_SYSTEMD_SCRIPT = "bluejay-trusty-storage-fixup.sh"
+
+# Hooks run by android-system's pre-start.sh just before the container starts.
+SRC_URI += "file://56-bluejay-trusty-storage"
+LXC_PRESTART_DIR = "${localstatedir}/lib/lxc/android/pre-start.d"
+
+do_install:append() {
+    install -d ${D}${LXC_PRESTART_DIR}
+    install -m 0755 ${UNPACKDIR}/56-bluejay-trusty-storage ${D}${LXC_PRESTART_DIR}/
+}
+
+FILES:${PN} += "${LXC_PRESTART_DIR}/56-bluejay-trusty-storage"
